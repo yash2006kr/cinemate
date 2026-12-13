@@ -63,9 +63,12 @@ const turnServer = import.meta.env.VITE_TURN_URL
 const rtcConfig = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
     ...(turnServer ? [turnServer] : [])
   ],
-  iceCandidatePoolSize: 4
+  iceCandidatePoolSize: 6
 };
 
 function getFullscreenElement() {
@@ -145,14 +148,23 @@ function VideoTile({ stream, name, muted = false, onPlaybackBlocked }) {
   const audioRef = useRef(null);
 
   useEffect(() => {
-    if (ref.current) {
-      ref.current.srcObject = stream;
-      ref.current.play().catch(() => onPlaybackBlocked?.());
+    function attachAndPlay() {
+      if (ref.current) {
+        if (ref.current.srcObject !== stream) ref.current.srcObject = stream;
+        ref.current.play().catch(() => onPlaybackBlocked?.());
+      }
+      if (audioRef.current) {
+        if (audioRef.current.srcObject !== stream) audioRef.current.srcObject = stream;
+        audioRef.current.play().catch(() => onPlaybackBlocked?.());
+      }
     }
-    if (audioRef.current) {
-      audioRef.current.srcObject = stream;
-      audioRef.current.play().catch(() => onPlaybackBlocked?.());
-    }
+
+    attachAndPlay();
+    if (!stream) return undefined;
+    stream.addEventListener("addtrack", attachAndPlay);
+    return () => {
+      stream.removeEventListener("addtrack", attachAndPlay);
+    };
   }, [stream, onPlaybackBlocked]);
 
   return (
@@ -169,6 +181,7 @@ function VideoTile({ stream, name, muted = false, onPlaybackBlocked }) {
         <audio
           ref={audioRef}
           autoPlay
+          playsInline
           onLoadedMetadata={() => audioRef.current?.play().catch(() => onPlaybackBlocked?.())}
         />
       )}
@@ -375,7 +388,10 @@ function App() {
     let cancelled = false;
     let hls = null;
     let nativeTrackListener = null;
+    let nativeErrorListener = null;
     let hlsRecoveryAttempts = 0;
+    let usedProxyFallback = false;
+    const proxyUrl = playback.r2Prefix ? `${serverUrl}/api/r2/stream/${playback.r2Prefix}master.m3u8` : null;
     setAudioTracksReady(false);
     setAvailableAudioTracks(playback.hlsTracks || []);
     const applyTrackList = (tracks) => {
@@ -406,8 +422,16 @@ function App() {
         }
         applyTrackList(Array.from(nativeTracks, (track) => ({ name: track.label, lang: track.language })));
       };
+      nativeErrorListener = () => {
+        if (!usedProxyFallback && proxyUrl) {
+          usedProxyFallback = true;
+          video.src = proxyUrl;
+          video.load();
+        }
+      };
       video.addEventListener("loadedmetadata", nativeTrackListener);
       video.addEventListener("canplay", nativeTrackListener);
+      video.addEventListener("error", nativeErrorListener);
     };
 
     import("hls.js").then(({ default: Hls }) => {
@@ -423,6 +447,13 @@ function App() {
       hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => applyTrackList(hls.audioTracks));
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !usedProxyFallback && proxyUrl) {
+          usedProxyFallback = true;
+          hlsRecoveryAttempts = 0;
+          hls.loadSource(proxyUrl);
+          hls.startLoad();
+          return;
+        }
         if (hlsRecoveryAttempts < 2 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
           hlsRecoveryAttempts += 1;
           hls.startLoad();
@@ -443,6 +474,7 @@ function App() {
       if (nativeTrackListener) {
         video.removeEventListener("loadedmetadata", nativeTrackListener);
         video.removeEventListener("canplay", nativeTrackListener);
+        if (nativeErrorListener) video.removeEventListener("error", nativeErrorListener);
         video.removeAttribute("src");
         video.load();
       }
@@ -487,6 +519,21 @@ function App() {
       document.body.classList.remove("has-theater-fullscreen");
     };
   }, [theaterMode]);
+
+  useEffect(() => {
+    function handleTabClose() {
+      const activeRoom = roomRef.current;
+      if (!activeRoom) return;
+      const body = JSON.stringify({ clientId, socketId: socket.id });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(`${serverUrl}/api/rooms/${activeRoom.code}/leave`, body);
+      }
+      socket.emit("room:leave", { roomCode: activeRoom.code });
+    }
+
+    window.addEventListener("pagehide", handleTabClose);
+    return () => window.removeEventListener("pagehide", handleTabClose);
+  }, []);
 
   useEffect(() => {
     function handleHotkeys(event) {
@@ -749,7 +796,15 @@ function App() {
   function createPeer(channel, peerId) {
     const key = peerKey(channel, peerId);
     const existing = peerConnections.current.get(key);
-    if (existing && existing.connectionState !== "closed") return existing;
+    if (existing && !["failed", "closed", "disconnected"].includes(existing.connectionState) && existing.iceConnectionState !== "failed") {
+      return existing;
+    }
+    if (existing) {
+      existing.close();
+      peerConnections.current.delete(key);
+      pendingIce.current.delete(key);
+      remoteStreams.current.delete(key);
+    }
 
     const pc = new RTCPeerConnection(rtcConfig);
     pc._makingOffer = false;
@@ -759,6 +814,12 @@ function App() {
 
     pc.onicecandidate = (event) => {
       if (event.candidate) emitSignal("webrtc:ice", peerId, channel, { candidate: event.candidate });
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === "failed" && pc.restartIce) {
+        pc.restartIce();
+      }
     };
 
     pc.onconnectionstatechange = () => {
@@ -894,12 +955,30 @@ function App() {
       .forEach((person) => makeOffer("call", person.id).catch(() => {}));
   }
 
+  async function syncCallLayerTracks() {
+    const activeRoom = roomRef.current;
+    if (!activeRoom) return;
+    const others = activeRoom.people.filter((person) => person.id !== socket.id);
+    await Promise.all(others.map(async (person) => {
+      const key = peerKey("call", person.id);
+      const pc = peerConnections.current.get(key);
+      if (pc && !["failed", "closed", "disconnected"].includes(pc.connectionState)) {
+        await syncCallTracks(pc);
+        if (pc.signalingState === "stable") {
+          await makeOffer("call", person.id).catch(() => {});
+        }
+      } else {
+        await makeOffer("call", person.id).catch(() => {});
+      }
+    }));
+  }
+
   async function startLocalMedia(nextDevice = device) {
     if (!nextDevice.audio && !nextDevice.video) {
       localMediaRef.current?.getTracks().forEach((track) => track.stop());
       setLocalMediaStream(null);
       localMediaRef.current = null;
-      restartCallLayer();
+      await syncCallLayerTracks();
       return;
     }
 
@@ -908,9 +987,7 @@ function App() {
         ? {
             echoCancellation: true,
             noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-            sampleRate: 48000
+            autoGainControl: true
           }
         : false,
       video: nextDevice.video
@@ -920,7 +997,7 @@ function App() {
     localMediaRef.current?.getTracks().forEach((track) => track.stop());
     localMediaRef.current = stream;
     setLocalMediaStream(stream);
-    restartCallLayer();
+    await syncCallLayerTracks();
   }
 
   async function chooseFile(event) {
@@ -995,7 +1072,8 @@ function App() {
       request.onload = () => {
         if (request.status >= 200 && request.status < 300) {
           try {
-            resolve(JSON.parse(request.responseText));
+            const data = JSON.parse(request.responseText);
+            resolve(data?.processing ? null : data);
           } catch {
             resolve(null);
           }
@@ -1014,6 +1092,19 @@ function App() {
   }
 
   async function uploadToR2(file) {
+    const multipartThreshold = 16 * 1024 * 1024;
+    if (file.size > multipartThreshold) {
+      try {
+        return await uploadToR2Multipart(file);
+      } catch (multipartError) {
+        console.warn("R2 multipart upload failed, falling back to single PUT:", multipartError.message);
+        setUploadProgress(0);
+      }
+    }
+    return uploadToR2Single(file);
+  }
+
+  async function uploadToR2Single(file) {
     const response = await fetch("/api/r2/presign", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1029,11 +1120,113 @@ function App() {
     if (!response.ok) throw new Error(signed.error || "Cloudflare R2 is not configured.");
 
     await uploadFileWithProgress(signed.uploadUrl, file);
+    return startR2Processing(signed.key, file.name);
+  }
+
+  async function uploadToR2Multipart(file) {
+    const partSize = 16 * 1024 * 1024;
+    const totalParts = Math.ceil(file.size / partSize);
+    const startRes = await fetch("/api/r2/multipart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "start",
+        roomCode: room.code,
+        fileName: file.name,
+        contentType: file.type || "application/octet-stream",
+        size: file.size
+      })
+    });
+    const started = await startRes.json();
+    if (!startRes.ok) throw new Error(started.error || "Cloudflare R2 multipart is not configured.");
+
+    const { uploadId, key } = started;
+    try {
+      const partNumbers = Array.from({ length: totalParts }, (_, i) => i + 1);
+      const signRes = await fetch("/api/r2/multipart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "sign-parts", key, uploadId, partNumbers })
+      });
+      const signed = await signRes.json();
+      if (!signRes.ok) throw new Error(signed.error || "Could not sign R2 upload parts.");
+
+      const loadedByPart = new Array(totalParts).fill(0);
+      const completedParts = new Array(totalParts);
+      const updateTotalProgress = () => {
+        const totalLoaded = loadedByPart.reduce((sum, bytes) => sum + bytes, 0);
+        setUploadProgress(Math.min(100, Math.round((totalLoaded / file.size) * 100)));
+      };
+
+      const concurrency = 4;
+      let nextIndex = 0;
+      async function worker() {
+        while (nextIndex < signed.urls.length) {
+          const currentIndex = nextIndex;
+          nextIndex += 1;
+          const { partNumber, uploadUrl } = signed.urls[currentIndex];
+          const start = (partNumber - 1) * partSize;
+          const end = Math.min(file.size, start + partSize);
+          const chunk = file.slice(start, end);
+
+          const eTag = await uploadPartWithProgress(uploadUrl, chunk, (loaded) => {
+            loadedByPart[currentIndex] = loaded;
+            updateTotalProgress();
+          });
+          if (!eTag) {
+            throw new Error("R2 CORS must expose ETag header for multipart uploads.");
+          }
+          completedParts[currentIndex] = { PartNumber: partNumber, ETag: eTag };
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, totalParts) }, () => worker()));
+
+      const completeRes = await fetch("/api/r2/multipart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "complete", key, uploadId, parts: completedParts })
+      });
+      const completed = await completeRes.json();
+      if (!completeRes.ok) throw new Error(completed.error || "Could not complete R2 multipart upload.");
+
+      return startR2Processing(key, file.name);
+    } catch (error) {
+      fetch("/api/r2/multipart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "abort", key, uploadId })
+      }).catch(() => {});
+      throw error;
+    }
+  }
+
+  function uploadPartWithProgress(uploadUrl, chunk, onProgress) {
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open("PUT", uploadUrl);
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(event.loaded);
+      };
+      request.onload = () => {
+        if (request.status >= 200 && request.status < 300) {
+          onProgress(chunk.size);
+          resolve(request.getResponseHeader("ETag") || request.getResponseHeader("etag"));
+        } else {
+          reject(new Error(`R2 part upload failed with status ${request.status}`));
+        }
+      };
+      request.onerror = () => reject(new Error("R2 part upload failed. Check bucket CORS settings."));
+      request.send(chunk);
+    });
+  }
+
+  function startR2Processing(key, title) {
     return new Promise((resolve, reject) => {
       socket.timeout(30000).emit("movie:process", {
         roomCode: room.code,
-        key: signed.key,
-        title: file.name
+        key,
+        title
       }, (error, result) => {
         if (error) reject(new Error("Could not start movie preparation. Check that the realtime server has deployed."));
         else if (result?.error) reject(new Error(result.error));
@@ -1124,6 +1317,7 @@ function App() {
       setDevice(next);
       await startLocalMedia(next);
       socket.emit("presence:update", { roomCode: room.code, patch: next });
+      unlockPlayback();
     } catch {
       alert(`${key === "audio" ? "Microphone" : "Camera"} permission was blocked.`);
       setDevice(device);

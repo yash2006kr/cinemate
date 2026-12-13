@@ -65,7 +65,7 @@ function runFfmpeg(inputPath, outputDir, metadata, onProgress) {
   if (compatibleVideo) {
     args.push("-c:v:0", "copy");
   } else {
-    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high");
+    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "superfast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high");
   }
 
   if (metadata.audio.length) {
@@ -154,11 +154,16 @@ export async function packageR2Movie({ roomCode, key, onProgress }) {
       onProgress?.(Math.min(88, Math.floor(progress * 0.88)));
     });
     const files = await readdir(outputDir);
-    for (let index = 0; index < files.length; index += 1) {
-      const filename = files[index];
-      const outputKey = `${prefix}/${filename}`;
-      await uploadR2File(outputKey, join(outputDir, filename), contentType(filename));
-      onProgress?.(90 + Math.floor(((index + 1) / files.length) * 9));
+    let uploadedCount = 0;
+    const concurrency = 4;
+    for (let i = 0; i < files.length; i += concurrency) {
+      const batch = files.slice(i, i + concurrency);
+      await Promise.all(batch.map(async (filename) => {
+        const outputKey = `${prefix}/${filename}`;
+        await uploadR2File(outputKey, join(outputDir, filename), contentType(filename));
+        uploadedCount += 1;
+        onProgress?.(90 + Math.floor((uploadedCount / files.length) * 9));
+      }));
     }
     onProgress?.(100);
     return {

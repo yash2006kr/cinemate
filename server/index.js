@@ -6,7 +6,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { rm, unlink } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { Server } from "socket.io";
-import { deleteR2Object, deleteR2Prefix, hasR2Config, missingR2Config } from "./r2.js";
+import { deleteR2Object, deleteR2Prefix, getR2ObjectStream, hasR2Config, missingR2Config } from "./r2.js";
 import { packageLocalMovie, packageR2Movie } from "./movie.js";
 
 const app = express();
@@ -14,7 +14,8 @@ const app = express();
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Range");
+  res.setHeader("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length");
   if (req.method === "OPTIONS") {
     res.sendStatus(204);
     return;
@@ -28,8 +29,8 @@ const io = new Server(server, {
     origin: true,
     methods: ["GET", "POST"]
   },
-  pingInterval: 25000,
-  pingTimeout: 60000
+  pingInterval: 10000,
+  pingTimeout: 20000
 });
 
 const rooms = new Map();
@@ -75,6 +76,65 @@ app.get("/health", (req, res) => {
   res.json({ ok: true });
 });
 
+app.use("/api/r2/stream", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.status(405).end();
+    return;
+  }
+  if (!hasR2Config()) {
+    res.status(503).json({ error: "R2 is not configured" });
+    return;
+  }
+  const key = decodeURIComponent(req.path.replace(/^\/+/, ""));
+  if (!key || key.includes("..") || !key.startsWith("rooms/")) {
+    res.status(400).json({ error: "Invalid stream key" });
+    return;
+  }
+  try {
+    const data = await getR2ObjectStream(key, req.headers.range);
+    if (data.ContentType) res.setHeader("Content-Type", data.ContentType);
+    if (data.ContentLength != null) res.setHeader("Content-Length", String(data.ContentLength));
+    if (data.AcceptRanges) res.setHeader("Accept-Ranges", data.AcceptRanges);
+    else res.setHeader("Accept-Ranges", "bytes");
+    if (data.ContentRange) res.setHeader("Content-Range", data.ContentRange);
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.status(data.ContentRange ? 206 : 200);
+    if (req.method === "HEAD") {
+      data.Body?.destroy?.();
+      res.end();
+      return;
+    }
+    data.Body.pipe(res);
+    req.on("close", () => data.Body?.destroy?.());
+  } catch (error) {
+    const status = error?.$metadata?.httpStatusCode || 404;
+    if (!res.headersSent) res.status(status).json({ error: error.message || "Stream not found" });
+  }
+});
+
+app.post("/api/rooms/:roomCode/leave", express.text({ type: "*/*" }), (req, res) => {
+  const roomCode = String(req.params.roomCode || "").trim().toUpperCase();
+  const room = rooms.get(roomCode);
+  if (!room) {
+    res.status(200).json({ ok: true });
+    return;
+  }
+  let payload = {};
+  try {
+    payload = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
+  } catch {
+    payload = {};
+  }
+  let targetSocketId = payload.socketId && room.people.has(payload.socketId) ? payload.socketId : null;
+  if (!targetSocketId && payload.clientId) {
+    targetSocketId = findPersonByClientId(room, payload.clientId)?.socketId || null;
+  }
+  if (targetSocketId) {
+    removePersonFromRoom(targetSocketId, roomCode, "left");
+  }
+  res.status(200).json({ ok: true });
+});
+
 app.post("/api/rooms/:roomCode/movie", upload.single("movie"), async (req, res) => {
   const roomCode = String(req.params.roomCode || "").trim().toUpperCase();
   const room = rooms.get(roomCode);
@@ -82,40 +142,73 @@ app.post("/api/rooms/:roomCode/movie", upload.single("movie"), async (req, res) 
     res.status(404).json({ error: "Room or movie file not found" });
     return;
   }
-
-  const outputFolder = `${roomCode}-${Date.now()}-hls`;
-  const outputDir = join(uploadsDir, outputFolder);
-  let prepared;
-  try {
-    prepared = await packageLocalMovie({
-      inputPath: req.file.path,
-      outputDir,
-      mediaBaseUrl: `${req.protocol}://${req.get("host")}/uploads/${outputFolder}`
-    });
-    await unlink(req.file.path);
-  } catch (error) {
+  if (processingRooms.has(roomCode)) {
     await unlink(req.file.path).catch(() => {});
-    await rm(outputDir, { recursive: true, force: true }).catch(() => {});
-    res.status(422).json({ error: error.message || "Could not prepare this movie for browser playback." });
+    res.status(409).json({ error: "A movie is already being prepared for this room." });
     return;
   }
 
-  await deleteRoomMovie(room);
-  room.playback = {
-    ...resetPlayback(),
-    title: req.file.originalname,
-    mediaUrl: prepared.mediaUrl,
-    localHlsDir: outputDir,
-    hlsTracks: prepared.hlsTracks,
-    audioTrackIndex: prepared.audioTrackIndex,
-    videoEncoded: prepared.encodedVideo,
-    source: "hls"
-  };
-  room.processing = null;
+  const safeTitle = String(req.file.originalname || "Movie").slice(0, 180);
+  const outputFolder = `${roomCode}-${Date.now()}-hls`;
+  const outputDir = join(uploadsDir, outputFolder);
+  const mediaBaseUrl = `${req.protocol}://${req.get("host")}/uploads/${outputFolder}`;
 
-  io.to(roomCode).emit("movie:ready", room.playback);
+  processingRooms.add(roomCode);
+  room.processing = { status: "processing", title: safeTitle, progress: 0, error: null };
   io.to(roomCode).emit("room:update", roomSnapshot(roomCode));
-  res.json(room.playback);
+  res.status(202).json({ ok: true, processing: true });
+
+  const previousPlayback = room.playback;
+  let lastProgress = -1;
+  try {
+    const prepared = await packageLocalMovie({
+      inputPath: req.file.path,
+      outputDir,
+      mediaBaseUrl,
+      onProgress: (progress) => {
+        const nextProgress = Math.max(0, Math.min(100, progress));
+        if (nextProgress === 100 || nextProgress >= lastProgress + 3) {
+          lastProgress = nextProgress;
+          room.processing = { status: "processing", title: safeTitle, progress: nextProgress, error: null };
+          io.to(roomCode).emit("room:update", roomSnapshot(roomCode));
+        }
+      }
+    });
+    await unlink(req.file.path).catch(() => {});
+
+    if (rooms.get(roomCode) !== room) {
+      await rm(outputDir, { recursive: true, force: true }).catch(() => {});
+      return;
+    }
+
+    room.playback = {
+      ...resetPlayback(),
+      title: safeTitle,
+      mediaUrl: prepared.mediaUrl,
+      localHlsDir: outputDir,
+      hlsTracks: prepared.hlsTracks,
+      audioTrackIndex: prepared.audioTrackIndex,
+      videoEncoded: prepared.encodedVideo,
+      source: "hls"
+    };
+    room.processing = null;
+
+    io.to(roomCode).emit("movie:ready", room.playback);
+    io.to(roomCode).emit("room:update", roomSnapshot(roomCode));
+    deleteRoomMovie({ playback: previousPlayback }).catch((error) => console.warn("Previous movie cleanup failed:", error.message));
+  } catch (error) {
+    await unlink(req.file.path).catch(() => {});
+    await rm(outputDir, { recursive: true, force: true }).catch(() => {});
+    room.processing = {
+      status: "error",
+      title: safeTitle,
+      progress: 0,
+      error: error.message || "Could not prepare this movie for browser playback."
+    };
+    io.to(roomCode).emit("room:update", roomSnapshot(roomCode));
+  } finally {
+    processingRooms.delete(roomCode);
+  }
 });
 
 function code() {
@@ -214,7 +307,7 @@ function scheduleEmptyRoomCleanup(roomCode) {
     endRoom(roomCode, "empty").catch((error) => {
       console.warn("Empty room cleanup failed:", error.message);
     });
-  }, 5000));
+  }, 2000));
 }
 
 function clearDisconnectTimer(socketId) {
@@ -549,7 +642,7 @@ io.on("connection", (socket) => {
       clearDisconnectTimer(socket.id);
       disconnectTimers.set(socket.id, setTimeout(() => {
         removePersonFromRoom(socket.id, roomCode, "disconnected");
-      }, 20000));
+      }, 8000));
     }
   });
 });

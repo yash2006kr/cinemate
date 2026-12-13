@@ -1,10 +1,14 @@
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectsCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
-  S3Client
+  S3Client,
+  UploadPartCommand
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -57,6 +61,71 @@ export async function createR2Upload({ key, contentType }) {
   };
 }
 
+export async function createR2MultipartUpload({ key, contentType }) {
+  const result = await r2Client().send(new CreateMultipartUploadCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key: key,
+    ContentType: contentType || "application/octet-stream"
+  }));
+  return {
+    uploadId: result.UploadId,
+    key
+  };
+}
+
+export async function signR2UploadParts({ key, uploadId, partNumbers }) {
+  const client = r2Client();
+  const urls = await Promise.all(
+    partNumbers.map(async (partNumber) => {
+      const command = new UploadPartCommand({
+        Bucket: process.env.R2_BUCKET,
+        Key: key,
+        UploadId: uploadId,
+        PartNumber: partNumber
+      });
+      return {
+        partNumber,
+        uploadUrl: await getSignedUrl(client, command, { expiresIn: uploadExpirySeconds })
+      };
+    })
+  );
+  return urls;
+}
+
+export async function completeR2MultipartUpload({ key, uploadId, parts }) {
+  await r2Client().send(new CompleteMultipartUploadCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key: key,
+    UploadId: uploadId,
+    MultipartUpload: {
+      Parts: parts
+        .slice()
+        .sort((a, b) => a.PartNumber - b.PartNumber)
+    }
+  }));
+  return {
+    key,
+    mediaUrl: publicR2Url(key)
+  };
+}
+
+export async function abortR2MultipartUpload({ key, uploadId }) {
+  if (!hasR2Config() || !key || !uploadId) return;
+  await r2Client().send(new AbortMultipartUploadCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key: key,
+    UploadId: uploadId
+  }));
+}
+
+export async function getR2ObjectStream(key, rangeHeader) {
+  return r2Client().send(new GetObjectCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key: key,
+    ...(rangeHeader ? { Range: rangeHeader } : {})
+  }));
+}
+
 export async function deleteR2Object(key) {
   if (!hasR2Config() || !key) return;
   await r2Client().send(new DeleteObjectCommand({
@@ -84,7 +153,7 @@ export async function uploadR2File(key, filepath, contentType) {
       CacheControl: "public, max-age=31536000, immutable"
     },
     partSize: 16 * 1024 * 1024,
-    queueSize: 2
+    queueSize: 6
   });
   await upload.done();
   return publicR2Url(key);
