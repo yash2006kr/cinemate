@@ -1037,7 +1037,10 @@ function App() {
     try {
       return await uploadToR2(file);
     } catch (r2Error) {
-      console.warn("Cloudflare R2 pipeline failed or unconfigured, attempting fallbacks:", r2Error.message);
+      if (r2Error?.uploadCompleted) {
+        throw r2Error;
+      }
+      console.warn("Cloudflare R2 upload unavailable, attempting fallbacks:", r2Error.message);
 
       // Fallback 1: Vercel Blob
       try {
@@ -1092,6 +1095,16 @@ function App() {
   }
 
   async function uploadToR2(file) {
+    const key = await uploadFileToR2(file);
+    try {
+      return await startR2Processing(key, file.name);
+    } catch (processError) {
+      processError.uploadCompleted = true;
+      throw processError;
+    }
+  }
+
+  async function uploadFileToR2(file) {
     const multipartThreshold = 16 * 1024 * 1024;
     if (file.size > multipartThreshold) {
       try {
@@ -1120,7 +1133,7 @@ function App() {
     if (!response.ok) throw new Error(signed.error || "Cloudflare R2 is not configured.");
 
     await uploadFileWithProgress(signed.uploadUrl, file);
-    return startR2Processing(signed.key, file.name);
+    return signed.key;
   }
 
   async function uploadToR2Multipart(file) {
@@ -1158,29 +1171,38 @@ function App() {
         setUploadProgress(Math.min(100, Math.round((totalLoaded / file.size) * 100)));
       };
 
+      const uploadOnePart = async (index) => {
+        const { partNumber, uploadUrl } = signed.urls[index];
+        const start = (partNumber - 1) * partSize;
+        const end = Math.min(file.size, start + partSize);
+        const chunk = file.slice(start, end);
+
+        const eTag = await uploadPartWithProgress(uploadUrl, chunk, (loaded) => {
+          loadedByPart[index] = loaded;
+          updateTotalProgress();
+        });
+        if (!eTag) {
+          throw new Error("R2 CORS must expose ETag header for multipart uploads.");
+        }
+        completedParts[index] = { PartNumber: partNumber, ETag: eTag };
+      };
+
+      // Probe Part 1 first so missing ETag CORS fails immediately after 1 part instead of uploading 100%
+      await uploadOnePart(0);
+
       const concurrency = 4;
-      let nextIndex = 0;
+      let nextIndex = 1;
       async function worker() {
         while (nextIndex < signed.urls.length) {
           const currentIndex = nextIndex;
           nextIndex += 1;
-          const { partNumber, uploadUrl } = signed.urls[currentIndex];
-          const start = (partNumber - 1) * partSize;
-          const end = Math.min(file.size, start + partSize);
-          const chunk = file.slice(start, end);
-
-          const eTag = await uploadPartWithProgress(uploadUrl, chunk, (loaded) => {
-            loadedByPart[currentIndex] = loaded;
-            updateTotalProgress();
-          });
-          if (!eTag) {
-            throw new Error("R2 CORS must expose ETag header for multipart uploads.");
-          }
-          completedParts[currentIndex] = { PartNumber: partNumber, ETag: eTag };
+          await uploadOnePart(currentIndex);
         }
       }
 
-      await Promise.all(Array.from({ length: Math.min(concurrency, totalParts) }, () => worker()));
+      if (signed.urls.length > 1) {
+        await Promise.all(Array.from({ length: Math.min(concurrency, signed.urls.length - 1) }, () => worker()));
+      }
 
       const completeRes = await fetch("/api/r2/multipart", {
         method: "POST",
@@ -1190,7 +1212,7 @@ function App() {
       const completed = await completeRes.json();
       if (!completeRes.ok) throw new Error(completed.error || "Could not complete R2 multipart upload.");
 
-      return startR2Processing(key, file.name);
+      return key;
     } catch (error) {
       fetch("/api/r2/multipart", {
         method: "POST",
@@ -1223,7 +1245,7 @@ function App() {
 
   function startR2Processing(key, title) {
     return new Promise((resolve, reject) => {
-      socket.timeout(30000).emit("movie:process", {
+      socket.timeout(60000).emit("movie:process", {
         roomCode: room.code,
         key,
         title
