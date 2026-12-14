@@ -240,6 +240,7 @@ function App() {
   const roomRef = useRef(null);
   const deviceRef = useRef(device);
   const autoJoinAttempted = useRef(false);
+  const uploadAbortRef = useRef(null);
 
   const isHost = room?.hostId === socket.id;
   const invite = room ? `${window.location.origin}?room=${room.code}` : "";
@@ -568,11 +569,17 @@ function App() {
   }
 
   function resetLocalRoom() {
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
     closeAllPeers();
     localMediaRef.current?.getTracks().forEach((track) => track.stop());
     movieStreamRef.current?.getTracks().forEach((track) => track.stop());
     setRoom(null);
+    setMessages([]);
     setLocalUrl("");
+    setUploading(false);
+    setUploadProgress(0);
+    setMovieSource(null);
     setRemoteMovieStream(null);
     setScreenStream(null);
     setLocalMediaStream(null);
@@ -580,6 +587,10 @@ function App() {
     setDevice({ audio: false, video: false });
     setNeedsPlaybackGesture(false);
     setPlayerWarning("");
+    setMovieLoadWarning(false);
+    setAvailableAudioTracks([]);
+    setAudioTracksReady(false);
+    setSelectedAudioTrack(0);
   }
 
   function addSystemMessage(messageText) {
@@ -1003,6 +1014,10 @@ function App() {
   async function chooseFile(event) {
     const file = event.target.files?.[0];
     if (!file) return;
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+
     if (localUrl) URL.revokeObjectURL(localUrl);
     const nextUrl = URL.createObjectURL(file);
     setLocalUrl(nextUrl);
@@ -1013,31 +1028,37 @@ function App() {
     setRemoteMovieStream(null);
     setScreenStream(null);
     try {
-      const playback = await uploadMovie(file);
+      const playback = await uploadMovie(file, controller.signal);
+      if (controller.signal.aborted) return;
       if (playback) {
         setRoom((current) => current ? { ...current, playback } : current);
         window.setTimeout(() => videoRef.current?.load(), 50);
         window.setTimeout(() => applyPlayback(playback), 250);
       }
     } catch (error) {
-      alert(`Movie upload failed: ${error.message}`);
+      if (error?.name !== "AbortError" && !controller.signal.aborted) {
+        alert(`Movie upload failed: ${error.message}`);
+      }
     } finally {
-      setUploading(false);
-      setUploadProgress(0);
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+        setUploading(false);
+        setUploadProgress(0);
+      }
       event.target.value = "";
     }
   }
 
-  async function uploadMovie(file) {
+  async function uploadMovie(file, signal) {
     if (isLocalhost) {
-      return uploadToLocalServer(file);
+      return uploadToLocalServer(file, signal);
     }
 
     // Try Cloudflare R2 first
     try {
-      return await uploadToR2(file);
+      return await uploadToR2(file, signal);
     } catch (r2Error) {
-      if (r2Error?.uploadCompleted) {
+      if (r2Error?.name === "AbortError" || signal?.aborted || r2Error?.uploadCompleted) {
         throw r2Error;
       }
       console.warn("Cloudflare R2 upload unavailable, attempting fallbacks:", r2Error.message);
@@ -1053,8 +1074,11 @@ function App() {
       // Fallback 2: Direct Realtime Server upload
       try {
         setUploadProgress(0);
-        return await uploadToLocalServer(file);
+        return await uploadToLocalServer(file, signal);
       } catch (serverError) {
+        if (serverError?.name === "AbortError" || signal?.aborted) {
+          throw serverError;
+        }
         console.warn("Direct server upload failed:", serverError.message);
       }
 
@@ -1062,17 +1086,28 @@ function App() {
     }
   }
 
-  function uploadToLocalServer(file) {
+  function uploadToLocalServer(file, signal) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Upload aborted", "AbortError"));
+        return;
+      }
       const body = new FormData();
       body.append("movie", file);
       const request = new XMLHttpRequest();
+      const onAbort = () => {
+        request.abort();
+        reject(new DOMException("Upload aborted", "AbortError"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
       request.open("POST", `${serverUrl}/api/rooms/${room.code}/movie`);
       request.upload.onprogress = (event) => {
-        if (!event.lengthComputable) return;
+        if (!event.lengthComputable || signal?.aborted) return;
         setUploadProgress(Math.round((event.loaded / event.total) * 100));
       };
       request.onload = () => {
+        signal?.removeEventListener("abort", onAbort);
         if (request.status >= 200 && request.status < 300) {
           try {
             const data = JSON.parse(request.responseText);
@@ -1089,13 +1124,19 @@ function App() {
           }
         }
       };
-      request.onerror = () => reject(new Error("Could not connect to the realtime server for upload."));
+      request.onerror = () => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error("Could not connect to the realtime server for upload."));
+      };
       request.send(body);
     });
   }
 
-  async function uploadToR2(file) {
-    const key = await uploadFileToR2(file);
+  async function uploadToR2(file, signal) {
+    const key = await uploadFileToR2(file, signal);
+    if (signal?.aborted) {
+      throw new DOMException("Upload aborted", "AbortError");
+    }
     try {
       return await startR2Processing(key, file.name);
     } catch (processError) {
@@ -1104,23 +1145,27 @@ function App() {
     }
   }
 
-  async function uploadFileToR2(file) {
+  async function uploadFileToR2(file, signal) {
     const multipartThreshold = 16 * 1024 * 1024;
     if (file.size > multipartThreshold) {
       try {
-        return await uploadToR2Multipart(file);
+        return await uploadToR2Multipart(file, signal);
       } catch (multipartError) {
+        if (multipartError?.name === "AbortError" || signal?.aborted) {
+          throw multipartError;
+        }
         console.warn("R2 multipart upload failed, falling back to single PUT:", multipartError.message);
         setUploadProgress(0);
       }
     }
-    return uploadToR2Single(file);
+    return uploadToR2Single(file, signal);
   }
 
-  async function uploadToR2Single(file) {
+  async function uploadToR2Single(file, signal) {
     const response = await fetch("/api/r2/presign", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
         roomCode: room.code,
         fileName: file.name,
@@ -1132,16 +1177,17 @@ function App() {
     const signed = await response.json();
     if (!response.ok) throw new Error(signed.error || "Cloudflare R2 is not configured.");
 
-    await uploadFileWithProgress(signed.uploadUrl, file);
+    await uploadFileWithProgress(signed.uploadUrl, file, signal);
     return signed.key;
   }
 
-  async function uploadToR2Multipart(file) {
+  async function uploadToR2Multipart(file, signal) {
     const partSize = 16 * 1024 * 1024;
     const totalParts = Math.ceil(file.size / partSize);
     const startRes = await fetch("/api/r2/multipart", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
         action: "start",
         roomCode: room.code,
@@ -1159,6 +1205,7 @@ function App() {
       const signRes = await fetch("/api/r2/multipart", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({ action: "sign-parts", key, uploadId, partNumbers })
       });
       const signed = await signRes.json();
@@ -1167,11 +1214,13 @@ function App() {
       const loadedByPart = new Array(totalParts).fill(0);
       const completedParts = new Array(totalParts);
       const updateTotalProgress = () => {
+        if (signal?.aborted) return;
         const totalLoaded = loadedByPart.reduce((sum, bytes) => sum + bytes, 0);
         setUploadProgress(Math.min(100, Math.round((totalLoaded / file.size) * 100)));
       };
 
       const uploadOnePart = async (index) => {
+        if (signal?.aborted) throw new DOMException("Upload aborted", "AbortError");
         const { partNumber, uploadUrl } = signed.urls[index];
         const start = (partNumber - 1) * partSize;
         const end = Math.min(file.size, start + partSize);
@@ -1180,7 +1229,7 @@ function App() {
         const eTag = await uploadPartWithProgress(uploadUrl, chunk, (loaded) => {
           loadedByPart[index] = loaded;
           updateTotalProgress();
-        });
+        }, signal);
         if (!eTag) {
           throw new Error("R2 CORS must expose ETag header for multipart uploads.");
         }
@@ -1194,6 +1243,7 @@ function App() {
       let nextIndex = 1;
       async function worker() {
         while (nextIndex < signed.urls.length) {
+          if (signal?.aborted) throw new DOMException("Upload aborted", "AbortError");
           const currentIndex = nextIndex;
           nextIndex += 1;
           await uploadOnePart(currentIndex);
@@ -1207,6 +1257,7 @@ function App() {
       const completeRes = await fetch("/api/r2/multipart", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({ action: "complete", key, uploadId, parts: completedParts })
       });
       const completed = await completeRes.json();
@@ -1223,14 +1274,25 @@ function App() {
     }
   }
 
-  function uploadPartWithProgress(uploadUrl, chunk, onProgress) {
+  function uploadPartWithProgress(uploadUrl, chunk, onProgress, signal) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Upload aborted", "AbortError"));
+        return;
+      }
       const request = new XMLHttpRequest();
+      const onAbort = () => {
+        request.abort();
+        reject(new DOMException("Upload aborted", "AbortError"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
       request.open("PUT", uploadUrl);
       request.upload.onprogress = (event) => {
-        if (event.lengthComputable) onProgress(event.loaded);
+        if (event.lengthComputable && !signal?.aborted) onProgress(event.loaded);
       };
       request.onload = () => {
+        signal?.removeEventListener("abort", onAbort);
         if (request.status >= 200 && request.status < 300) {
           onProgress(chunk.size);
           resolve(request.getResponseHeader("ETag") || request.getResponseHeader("etag"));
@@ -1238,7 +1300,10 @@ function App() {
           reject(new Error(`R2 part upload failed with status ${request.status}`));
         }
       };
-      request.onerror = () => reject(new Error("R2 part upload failed. Check bucket CORS settings."));
+      request.onerror = () => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error("R2 part upload failed. Check bucket CORS settings."));
+      };
       request.send(chunk);
     });
   }
@@ -1257,20 +1322,34 @@ function App() {
     });
   }
 
-  function uploadFileWithProgress(uploadUrl, file) {
+  function uploadFileWithProgress(uploadUrl, file, signal) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Upload aborted", "AbortError"));
+        return;
+      }
       const request = new XMLHttpRequest();
+      const onAbort = () => {
+        request.abort();
+        reject(new DOMException("Upload aborted", "AbortError"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
       request.open("PUT", uploadUrl);
       request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
       request.upload.onprogress = (event) => {
-        if (!event.lengthComputable) return;
+        if (!event.lengthComputable || signal?.aborted) return;
         setUploadProgress(Math.round((event.loaded / event.total) * 100));
       };
       request.onload = () => {
+        signal?.removeEventListener("abort", onAbort);
         if (request.status >= 200 && request.status < 300) resolve();
         else reject(new Error(`R2 upload failed with status ${request.status}`));
       };
-      request.onerror = () => reject(new Error("R2 upload failed. Check bucket CORS settings."));
+      request.onerror = () => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error("R2 upload failed. Check bucket CORS settings."));
+      };
       request.send(file);
     });
   }
