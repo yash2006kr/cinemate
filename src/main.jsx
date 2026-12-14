@@ -441,7 +441,7 @@ function App() {
         attachNativeHls();
         return;
       }
-      hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+      hls = new Hls({ enableWorker: false, lowLatencyMode: false, startFragPrefetch: true, maxBufferLength: 15, maxMaxBufferLength: 30 });
       hlsPlayerRef.current = hls;
       hls.on(Hls.Events.MEDIA_ATTACHED, () => hls.loadSource(playback.mediaUrl));
       hls.on(Hls.Events.MANIFEST_PARSED, () => applyTrackList(hls.audioTracks));
@@ -688,6 +688,12 @@ function App() {
     if (player?.currentTime > 1 || player?.readyState >= 2) {
       setMovieLoadWarning(false);
       setPlayerWarning("");
+      return;
+    }
+    const playback = roomRef.current?.playback;
+    if (playback?.source === "mp4" && playback.r2Prefix && player && !player.src.includes("/api/r2/stream/")) {
+      player.src = `${serverUrl}/api/r2/stream/${playback.r2Prefix}movie.mp4`;
+      player.load();
       return;
     }
     setMovieLoadWarning(true);
@@ -1464,6 +1470,7 @@ function App() {
   }
 
   function unlockPlayback() {
+    hlsPlayerRef.current?.startLoad?.();
     document.querySelectorAll("video, audio").forEach((player) => {
       player.play().catch(() => {});
     });

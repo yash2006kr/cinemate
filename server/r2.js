@@ -152,8 +152,8 @@ export async function uploadR2File(key, filepath, contentType) {
       ContentType: contentType,
       CacheControl: "public, max-age=31536000, immutable"
     },
-    partSize: 16 * 1024 * 1024,
-    queueSize: 6
+    partSize: 32 * 1024 * 1024,
+    queueSize: 8
   });
   await upload.done();
   return publicR2Url(key);

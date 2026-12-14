@@ -54,6 +54,70 @@ function hlsTrackName(label) {
   return label.normalize("NFKD").replace(/[^\w .()-]/g, "").replace(/[\s,=:/\\]+/g, "_").slice(0, 48) || "Audio";
 }
 
+function isCompatibleVideo(metadata) {
+  return metadata.video.codec_name === "h264" && metadata.video.pix_fmt === "yuv420p";
+}
+
+function isCompatibleMp4Audio(metadata) {
+  if (metadata.audio.length === 0) return true;
+  if (metadata.audio.length > 1) return false;
+  return ["aac", "mp3"].includes(String(metadata.audio[0]?.codec_name || "").toLowerCase());
+}
+
+function spawnFfmpeg(args, duration, onProgress) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpegPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdoutBuffer = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdoutBuffer += chunk;
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() || "";
+      for (const line of lines) {
+        const [key, value] = line.split("=", 2);
+        if (key === "out_time_us" && duration > 0) {
+          onProgress?.(Math.min(99, Math.floor((Number(value) / 1_000_000 / duration) * 100)));
+        }
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr = `${stderr}${chunk}`.slice(-12000);
+    });
+    child.on("error", (error) => reject(new Error(`Could not start FFmpeg: ${error.message}`)));
+    child.on("close", (code) => {
+      if (code === 0) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg could not prepare this movie. ${stderr.split(/\r?\n/).filter(Boolean).slice(-4).join(" ")}`));
+      }
+    });
+  });
+}
+
+function runMp4Remux(inputPath, outputFile, metadata, onProgress) {
+  const args = ["-hide_banner", "-y", "-i", inputPath, "-map", "0:v:0"];
+  if (metadata.audio.length === 1) {
+    args.push("-map", "0:a:0");
+  }
+  if (isCompatibleVideo(metadata)) {
+    args.push("-c:v:0", "copy");
+  } else {
+    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "superfast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high");
+  }
+  if (metadata.audio.length === 1) {
+    if (isCompatibleMp4Audio(metadata)) {
+      args.push("-c:a:0", "copy");
+    } else {
+      args.push("-c:a:0", "aac", "-b:a", process.env.HLS_AUDIO_BITRATE || "192k");
+    }
+  }
+  args.push("-movflags", "+faststart", "-progress", "pipe:1", "-nostats", outputFile);
+  return spawnFfmpeg(args, metadata.duration, onProgress);
+}
+
 function runFfmpeg(inputPath, outputDir, metadata, onProgress) {
   const streamMap = [];
   const args = ["-hide_banner", "-y", "-i", inputPath, "-map", "0:v:0"];
@@ -61,7 +125,7 @@ function runFfmpeg(inputPath, outputDir, metadata, onProgress) {
     args.push("-map", `0:a:${index}`);
   }
 
-  const compatibleVideo = metadata.video.codec_name === "h264" && metadata.video.pix_fmt === "yuv420p";
+  const compatibleVideo = isCompatibleVideo(metadata);
   if (compatibleVideo) {
     args.push("-c:v:0", "copy");
   } else {
@@ -85,57 +149,34 @@ function runFfmpeg(inputPath, outputDir, metadata, onProgress) {
     "-hls_time", "6",
     "-hls_list_size", "0",
     "-hls_playlist_type", "vod",
-    "-hls_flags", "single_file+independent_segments",
+    "-hls_flags", "independent_segments",
     "-var_stream_map", streamMap.join(" "),
     "-master_pl_name", "master.m3u8",
-    "-hls_segment_filename", join(outputDir, "stream_%v.ts"),
+    "-hls_segment_filename", join(outputDir, "stream_%v_%04d.ts"),
     "-progress", "pipe:1",
     "-nostats",
     join(outputDir, "stream_%v.m3u8")
   );
 
-  return new Promise((resolve, reject) => {
-    const child = spawn(ffmpegPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdoutBuffer = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      stdoutBuffer += chunk;
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() || "";
-      for (const line of lines) {
-        const [key, value] = line.split("=", 2);
-        if (key === "out_time_us" && metadata.duration > 0) {
-          onProgress?.(Math.min(99, Math.floor((Number(value) / 1_000_000 / metadata.duration) * 100)));
-        }
-      }
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr = `${stderr}${chunk}`.slice(-12000);
-    });
-    child.on("error", (error) => reject(new Error(`Could not start FFmpeg: ${error.message}`)));
-    child.on("close", (code) => {
-      if (code === 0) {
-        onProgress?.(100);
-        resolve();
-      } else {
-        reject(new Error(`FFmpeg could not prepare this movie. ${stderr.split(/\r?\n/).filter(Boolean).slice(-4).join(" ")}`));
-      }
-    });
-  });
+  return spawnFfmpeg(args, metadata.duration, onProgress);
 }
 
-async function createHls(inputPath, outputDir, onProgress) {
+async function createPlayableMovie(inputPath, outputDir, onProgress) {
   const metadata = await inspectMovie(inputPath);
+  if (metadata.audio.length <= 1) {
+    const outputFile = join(outputDir, "movie.mp4");
+    await runMp4Remux(inputPath, outputFile, metadata, onProgress);
+    return { metadata, mode: "mp4", outputFile };
+  }
   await runFfmpeg(inputPath, outputDir, metadata, onProgress);
-  return metadata;
+  return { metadata, mode: "hls" };
 }
 
 function contentType(filename) {
   switch (extname(filename).toLowerCase()) {
     case ".m3u8": return "application/vnd.apple.mpegurl";
     case ".ts": return "video/mp2t";
+    case ".mp4": return "video/mp4";
     default: return "application/octet-stream";
   }
 }
@@ -145,17 +186,31 @@ export async function packageR2Movie({ roomCode, key, onProgress }) {
   await mkdir(tempBase, { recursive: true });
   const workingDir = await mkdtemp(join(tempBase, "cinemate-"));
   const inputPath = join(workingDir, basename(key));
-  const outputDir = join(workingDir, "hls");
-  const prefix = `rooms/${roomCode}/${Date.now()}-hls`;
+  const outputDir = join(workingDir, "out");
+  const prefix = `rooms/${roomCode}/${Date.now()}-media`;
   try {
     await downloadR2Object(key, inputPath);
     await mkdir(outputDir, { recursive: true });
-    const metadata = await createHls(inputPath, outputDir, (progress) => {
+    const { metadata, mode, outputFile } = await createPlayableMovie(inputPath, outputDir, (progress) => {
       onProgress?.(Math.min(88, Math.floor(progress * 0.88)));
     });
+    if (mode === "mp4") {
+      const outputKey = `${prefix}/movie.mp4`;
+      await uploadR2File(outputKey, outputFile, "video/mp4");
+      onProgress?.(100);
+      return {
+        source: "mp4",
+        mediaUrl: publicR2Url(outputKey),
+        r2Prefix: `${prefix}/`,
+        hlsTracks: metadata.tracks,
+        audioTrackIndex: 0,
+        encodedVideo: !isCompatibleVideo(metadata)
+      };
+    }
+
     const files = await readdir(outputDir);
     let uploadedCount = 0;
-    const concurrency = 4;
+    const concurrency = 8;
     for (let i = 0; i < files.length; i += concurrency) {
       const batch = files.slice(i, i + concurrency);
       await Promise.all(batch.map(async (filename) => {
@@ -167,11 +222,12 @@ export async function packageR2Movie({ roomCode, key, onProgress }) {
     }
     onProgress?.(100);
     return {
+      source: "hls",
       mediaUrl: publicR2Url(`${prefix}/master.m3u8`),
       r2Prefix: `${prefix}/`,
       hlsTracks: metadata.tracks,
       audioTrackIndex: Math.max(0, metadata.tracks.findIndex((track) => track.default)),
-      encodedVideo: !(metadata.video.codec_name === "h264" && metadata.video.pix_fmt === "yuv420p")
+      encodedVideo: !isCompatibleVideo(metadata)
     };
   } catch (error) {
     await deleteR2Prefix(`${prefix}/`).catch(() => {});
@@ -184,11 +240,12 @@ export async function packageR2Movie({ roomCode, key, onProgress }) {
 export async function packageLocalMovie({ inputPath, outputDir, mediaBaseUrl, onProgress }) {
   await rm(outputDir, { recursive: true, force: true });
   await mkdir(outputDir, { recursive: true });
-  const metadata = await createHls(inputPath, outputDir, onProgress);
+  const { metadata, mode } = await createPlayableMovie(inputPath, outputDir, onProgress);
   return {
-    mediaUrl: `${mediaBaseUrl.replace(/\/$/, "")}/master.m3u8`,
+    source: mode,
+    mediaUrl: `${mediaBaseUrl.replace(/\/$/, "")}/${mode === "mp4" ? "movie.mp4" : "master.m3u8"}`,
     hlsTracks: metadata.tracks,
     audioTrackIndex: Math.max(0, metadata.tracks.findIndex((track) => track.default)),
-    encodedVideo: !(metadata.video.codec_name === "h264" && metadata.video.pix_fmt === "yuv420p")
+    encodedVideo: !isCompatibleVideo(metadata)
   };
 }

@@ -189,7 +189,7 @@ app.post("/api/rooms/:roomCode/movie", upload.single("movie"), async (req, res) 
       hlsTracks: prepared.hlsTracks,
       audioTrackIndex: prepared.audioTrackIndex,
       videoEncoded: prepared.encodedVideo,
-      source: "hls"
+      source: prepared.source || "hls"
     };
     room.processing = null;
 
@@ -530,7 +530,7 @@ io.on("connection", (socket) => {
         hlsTracks: prepared.hlsTracks,
         audioTrackIndex: prepared.audioTrackIndex,
         videoEncoded: prepared.encodedVideo,
-        source: "hls"
+        source: prepared.source || "hls"
       };
       room.processing = null;
       try {
