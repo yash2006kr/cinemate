@@ -242,6 +242,7 @@ function App() {
   const autoJoinAttempted = useRef(false);
   const uploadAbortRef = useRef(null);
   const wasHostRef = useRef(false);
+  const initialSyncDoneRef = useRef(false);
 
   const isHost = room?.hostId === socket.id;
   const invite = room ? `${window.location.origin}?room=${room.code}` : "";
@@ -512,6 +513,10 @@ function App() {
   }, [room?.processing?.status, room?.playback?.mediaUrl, room?.playback?.source]);
 
   useEffect(() => {
+    initialSyncDoneRef.current = false;
+  }, [movieUrl, room?.playback?.mediaUrl]);
+
+  useEffect(() => {
     if (!movieUrl || !room?.playback || room.playback.source === "hls") return;
     window.setTimeout(() => applyPlayback(room.playback), 150);
   }, [movieUrl, room?.playback?.mediaUrl]);
@@ -681,11 +686,22 @@ function App() {
   function publishPlayback(patch = {}) {
     const player = videoRef.current;
     if (!room || !player || syncing.current) return;
+    const nextPlayback = {
+      ...room.playback,
+      paused: player.paused,
+      currentTime: player.currentTime,
+      updatedAt: Date.now(),
+      ...patch
+    };
+    if (roomRef.current) {
+      roomRef.current = { ...roomRef.current, playback: nextPlayback };
+    }
+    setRoom((current) => current ? { ...current, playback: nextPlayback } : current);
     socket.emit("playback:update", {
       roomCode: room.code,
       playback: {
-        paused: player.paused,
-        currentTime: player.currentTime,
+        paused: nextPlayback.paused,
+        currentTime: nextPlayback.currentTime,
         ...patch
       }
     });
@@ -707,7 +723,10 @@ function App() {
     }
     setMovieLoadWarning(false);
     setPlayerWarning("");
-    applyPlayback(roomRef.current?.playback);
+    if (!initialSyncDoneRef.current) {
+      initialSyncDoneRef.current = true;
+      applyPlayback(roomRef.current?.playback);
+    }
   }
 
   function handleMovieError() {
@@ -1623,11 +1642,11 @@ function App() {
               controlsList="nodownload noplaybackrate"
               disablePictureInPicture
               onLoadedMetadata={handleMovieMetadata}
-              onCanPlay={handleMovieMetadata}
               onError={handleMovieError}
               onPlaying={() => {
                 setMovieLoadWarning(false);
                 setPlayerWarning("");
+                setNeedsPlaybackGesture(false);
               }}
               onPlay={() => publishPlayback({ paused: false })}
               onPause={() => publishPlayback({ paused: true })}
@@ -1776,7 +1795,7 @@ function App() {
           <div className="sync-card">
             <h3><Volume2 size={18} /> Watch Control</h3>
             <div className="sync-buttons">
-              <button onClick={() => videoRef.current?.play()} disabled={!isHost}>
+              <button onClick={() => attemptPlay(videoRef.current)} disabled={!isHost}>
                 <Play size={18} />
               </button>
               <button onClick={() => videoRef.current?.pause()} disabled={!isHost}>
