@@ -390,9 +390,19 @@ function ensureRoom(roomCode, hostId) {
 }
 
 io.on("connection", (socket) => {
-  socket.on("room:create", ({ name, clientId }, reply) => {
-    const roomCode = code();
+  socket.on("room:create", ({ name, clientId, roomCode: requestedCode, playback }, reply) => {
+    const normalizedRequested = String(requestedCode || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const roomCode = normalizedRequested && normalizedRequested.length >= 4 && !rooms.has(normalizedRequested)
+      ? normalizedRequested
+      : code();
     const room = ensureRoom(roomCode, socket.id);
+    if (playback && typeof playback === "object" && playback.mediaUrl) {
+      room.playback = {
+        ...resetPlayback(),
+        ...playback,
+        updatedAt: Date.now()
+      };
+    }
     if (cleanupTimers.has(roomCode)) {
       clearTimeout(cleanupTimers.get(roomCode));
       cleanupTimers.delete(roomCode);

@@ -41,8 +41,8 @@ const serverUrl = import.meta.env.VITE_SIGNALING_URL || (
   isLocalhost ? "http://localhost:3001" : window.location.origin
 );
 const socket = io(serverUrl, { autoConnect: true, reconnection: true, reconnectionAttempts: Infinity });
-const clientId = localStorage.getItem("cinemate:clientId") || crypto.randomUUID();
-localStorage.setItem("cinemate:clientId", clientId);
+const clientId = sessionStorage.getItem("cinemate:clientId") || crypto.randomUUID();
+sessionStorage.setItem("cinemate:clientId", clientId);
 const reactions = [
   { emoji: "😂", key: "L", label: "Laugh" },
   { emoji: "❤️", key: "H", label: "Love" },
@@ -241,6 +241,7 @@ function App() {
   const deviceRef = useRef(device);
   const autoJoinAttempted = useRef(false);
   const uploadAbortRef = useRef(null);
+  const wasHostRef = useRef(false);
 
   const isHost = room?.hostId === socket.id;
   const invite = room ? `${window.location.origin}?room=${room.code}` : "";
@@ -259,6 +260,11 @@ function App() {
 
   useEffect(() => {
     roomRef.current = room;
+    if (room && socket.id) {
+      wasHostRef.current = room.hostId === socket.id;
+    } else if (!room) {
+      wasHostRef.current = false;
+    }
   }, [room]);
 
   useEffect(() => {
@@ -299,7 +305,28 @@ function App() {
       const activeRoom = roomRef.current;
       if (!activeRoom) return;
       socket.emit("room:join", { roomCode: activeRoom.code, name: rememberName(), clientId }, (snapshot) => {
-        if (snapshot?.error) return;
+        if (snapshot?.error) {
+          if (wasHostRef.current) {
+            socket.emit("room:create", {
+              name: rememberName(),
+              clientId,
+              roomCode: activeRoom.code,
+              playback: activeRoom.playback
+            }, (recreated) => {
+              if (!recreated?.error) {
+                setRoom(recreated);
+                reconcilePeers(recreated);
+                const activeDevice = deviceRef.current;
+                if (activeDevice.audio || activeDevice.video) {
+                  socket.emit("presence:update", { roomCode: recreated.code, patch: activeDevice });
+                }
+              }
+            });
+          } else {
+            resetLocalRoom();
+          }
+          return;
+        }
         setRoom(snapshot);
         reconcilePeers(snapshot);
         const activeDevice = deviceRef.current;
