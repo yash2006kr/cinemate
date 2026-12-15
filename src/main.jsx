@@ -1113,9 +1113,8 @@ function App() {
           throw serverError;
         }
         console.warn("Direct server upload failed:", serverError.message);
+        throw new Error(`${r2Error.message} (Server fallback: ${serverError.message})`);
       }
-
-      throw r2Error;
     }
   }
 
