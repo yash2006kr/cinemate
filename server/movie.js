@@ -105,7 +105,7 @@ function runMp4Remux(inputPath, outputFile, metadata, onProgress) {
   if (isCompatibleVideo(metadata)) {
     args.push("-c:v:0", "copy");
   } else {
-    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "superfast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high");
+    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-profile:v", "high", "-threads", "0");
   }
   if (metadata.audio.length === 1) {
     if (isCompatibleMp4Audio(metadata)) {
@@ -129,13 +129,18 @@ function runFfmpeg(inputPath, outputDir, metadata, onProgress) {
   if (compatibleVideo) {
     args.push("-c:v:0", "copy");
   } else {
-    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "superfast", "-crf", "18", "-pix_fmt", "yuv420p", "-profile:v", "high");
+    args.push("-c:v:0", "libx264", "-preset", process.env.FFMPEG_PRESET || "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-profile:v", "high", "-threads", "0");
   }
 
   if (metadata.audio.length) {
-    args.push("-c:a", "aac", "-b:a", process.env.HLS_AUDIO_BITRATE || "256k");
     const defaultAudioIndex = Math.max(0, metadata.tracks.findIndex((track) => track.default));
     metadata.tracks.forEach((track, index) => {
+      const codec = String(track.codec || "").toLowerCase();
+      if (codec === "aac" || codec === "mp3") {
+        args.push(`-c:a:${index}`, "copy");
+      } else {
+        args.push(`-c:a:${index}`, "aac", `-b:a:${index}`, process.env.HLS_AUDIO_BITRATE || "192k");
+      }
       const language = /^[a-zA-Z]{2,3}$/.test(track.language) ? track.language.toLowerCase() : "und";
       streamMap.push(`a:${index},agroup:cinemate-audio,name:${hlsTrackName(track.label)},language:${language},default:${index === defaultAudioIndex ? "yes" : "no"}`);
     });
@@ -146,7 +151,7 @@ function runFfmpeg(inputPath, outputDir, metadata, onProgress) {
 
   args.push(
     "-f", "hls",
-    "-hls_time", "6",
+    "-hls_time", "20",
     "-hls_list_size", "0",
     "-hls_playlist_type", "vod",
     "-hls_flags", "independent_segments",
@@ -210,7 +215,7 @@ export async function packageR2Movie({ roomCode, key, onProgress }) {
 
     const files = await readdir(outputDir);
     let uploadedCount = 0;
-    const concurrency = 8;
+    const concurrency = 16;
     for (let i = 0; i < files.length; i += concurrency) {
       const batch = files.slice(i, i + concurrency);
       await Promise.all(batch.map(async (filename) => {
